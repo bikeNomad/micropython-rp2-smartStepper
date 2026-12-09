@@ -72,6 +72,11 @@ class SmartStepper:
         self._accelTable = []
         self._initAccelTable(accelCurve)
 
+        # Reused (freq, pulses) slots. Builds overwrite these in place.
+        # A returned slice aliases the pool, so read it before the next build.
+        self._profilePool = [[0.0, 0] for _ in range(NB_ACCEL_PTS * 2 + 8)]
+        self._profileLen = 0
+
         self._pulseGenerator = pulseGenerator.PulseGenerator(stepPin)
         self._pulseCounter = pulseCounter.PulseCounter(stepPin, dirPin)
 
@@ -102,6 +107,30 @@ class SmartStepper:
         else:
             raise SmartStepperError(f"Unknown '{accelCurve}' acceleration curve")
 
+    def _resetProfile(self):
+        self._profileLen = 0
+
+    def _appendPoint(self, freq, pulses):
+        pair = self._profilePool[self._profileLen]
+        pair[0] = freq
+        pair[1] = pulses
+        self._profileLen += 1
+
+    def _reverseProfile(self, start, end):
+        """Reverse pool slots [start, end) by swapping the pair objects."""
+        pool = self._profilePool
+        i = start
+        j = end - 1
+        while i < j:
+            pair = pool[i]
+            pool[i] = pool[j]
+            pool[j] = pair
+            i += 1
+            j -= 1
+
+    def _profileSlice(self):
+        return self._profilePool[: self._profileLen]
+
     @micropython.native
     def _accelPoints(self, fromSpeed, toSpeed, accel=None):
         """Compute acceleration (or deceleration) points from fromSpeed to toSpeed.
@@ -117,13 +146,12 @@ class SmartStepper:
             accel = self._acceleration
 
         if fromSpeed > toSpeed:
-            pts = self._accelPoints(toSpeed, fromSpeed, accel=accel)
-            pts.reverse()
-            return pts
+            start = self._profileLen
+            self._accelPoints(toSpeed, fromSpeed, accel=accel)
+            self._reverseProfile(start, self._profileLen)
+            return
 
-        points = []
-        points_append = points.append
-
+        pool = self._profilePool
         spu = self._stepsPerUnit
         accelTable = self._accelTable
 
@@ -134,32 +162,42 @@ class SmartStepper:
         realSteps = 0
         dt = accelTime / NB_ACCEL_PTS
         speedRange = toSpeed - fromSpeed
+        n = self._profileLen
+        ramp_start = n
         for i in range(NB_ACCEL_PTS):
             y = accelTable[i]
             speed_spu = (fromSpeed + speedRange * y) * spu
             pulses = round(speed_spu * dt)
             if pulses:
-                points_append((speed_spu, pulses))
+                pair = pool[n]
+                pair[0] = speed_spu
+                pair[1] = pulses
+                n += 1
             realSteps += pulses
 
         if realSteps < accelSteps:
-            points_append((toSpeed * spu, accelSteps - realSteps))
+            pair = pool[n]
+            pair[0] = toSpeed * spu
+            pair[1] = accelSteps - realSteps
+            n += 1
         elif realSteps > accelSteps:
             # Trim excess steps caused by floating-point rounding
             excess = realSteps - accelSteps
-            while excess > 0 and points:
-                freq, n = points[-1]
-                trim = min(n, excess)
-                if n - trim > 0:
-                    points[-1] = (freq, n - trim)
+            while excess > 0 and n > ramp_start:
+                pulses = pool[n - 1][1]
+                trim = min(pulses, excess)
+                if pulses - trim > 0:
+                    pool[n - 1][1] = pulses - trim
                 else:
-                    points.pop()
+                    n -= 1
                 excess -= trim
 
-        return points
+        self._profileLen = n
 
     @micropython.native
-    def _buildProfile(self, fromSpeed, remaining, triangular=False, forced_peak=None):
+    def _buildProfile(
+        self, fromSpeed, remaining, triangular=False, forced_peak=None, materialize=True
+    ):
         """Build a complete motion profile from fromSpeed over remaining distance.
 
         Computes the achievable peak speed given the distance, then produces
@@ -174,8 +212,11 @@ class SmartStepper:
 
         Returns a list of (freq_steps_per_s, nbPulses) tuples for the pulse generator.
         """
+        self._resetProfile()
         if abs(remaining) < 1.0 / self._stepsPerUnit:
-            return []
+            if materialize:
+                return self._profileSlice()
+            return None
 
         accel = self._acceleration  # may be overridden below
 
@@ -208,11 +249,10 @@ class SmartStepper:
             else:
                 peakSpeed = min(peak, self._maxSpeed)
 
-        points = []
-
-        # Speed adjustment phase: accel or decel from fromSpeed to peakSpeed
+        # Speed adjustment phase: accel or decel from fromSpeed to peakSpeed.
+        # Written straight into the profile pool; the return slice is unused.
         if abs(fromSpeed - peakSpeed) > 1e-6:
-            points.extend(self._accelPoints(fromSpeed, peakSpeed, accel=accel))
+            self._accelPoints(fromSpeed, peakSpeed, accel=accel)
 
         # Const speed phase — omitted for triangular moves; present when forced_peak
         # is set (accel_time / MultiAxis) or when the move hits the speed ceiling.
@@ -224,12 +264,14 @@ class SmartStepper:
             constDist = abs(remaining) - rampDist - decelDist
             constSteps = round(constDist * self._stepsPerUnit)
             if constSteps > 0:
-                points.append((peakSpeed * self._stepsPerUnit, constSteps))
+                self._appendPoint(peakSpeed * self._stepsPerUnit, constSteps)
 
-        # Decel phase: peakSpeed → minSpeed
-        points.extend(self._accelPoints(peakSpeed, self._minSpeed, accel=accel))
+        # Decel phase: peakSpeed -> minSpeed
+        self._accelPoints(peakSpeed, self._minSpeed, accel=accel)
 
-        return points
+        if materialize:
+            return self._profileSlice()
+        return None
 
     def _profile_time(self, distance, forced_peak=None):
         """Return the actual total move duration for a given distance.
@@ -241,11 +283,28 @@ class SmartStepper:
 
         Used by MultiAxis to get an accurate T_dominant and to drive the
         binary search for subordinate-axis peak speeds.
+
+        On a Pico 2, 31 calls still take about 214 ms. The time is the
+        float ramp loop, not allocation, and a fixed-point loop would not
+        stay bit-identical. A coordinated replan still needs the closed-form
+        peak-speed shortcut (P6 Q5).
         """
-        points = self._buildProfile(self._minSpeed, distance, forced_peak=forced_peak)
-        if not points:
-            return 0.0
-        return sum(n / f for f, n in points)
+        self._buildProfile(
+            self._minSpeed, distance, forced_peak=forced_peak, materialize=False
+        )
+        return self._sumProfile()
+
+    @micropython.native
+    def _sumProfile(self):
+        """Sum nbPulses/freq over the profile just built. No allocation."""
+        total = 0.0
+        pool = self._profilePool
+        i = 0
+        n = self._profileLen
+        while i < n:
+            total += pool[i][1] / pool[i][0]
+            i += 1
+        return total
 
     def _updateDirection(self, direction):
         """Update dir pin according to direction.
@@ -442,10 +501,9 @@ class SmartStepper:
         self.enable()
         self._updateDirection(direction)
 
-        points = []
-
-        # Acceleration
-        points.extend(self._accelPoints(self._minSpeed, maxSpeed))
+        self._resetProfile()
+        self._accelPoints(self._minSpeed, maxSpeed)
+        points = self._profileSlice()
 
         # Constant speed
         #         print("\nDEBUG::Constant speed phase:")
@@ -586,36 +644,118 @@ class SmartStepper:
         if emergency:
             self._pulseGenerator.stop()
         else:
-            points = self._accelPoints(self.speed, self._minSpeed)
+            self._resetProfile()
+            self._accelPoints(self.speed, self._minSpeed)
+            points = self._profileSlice()
             if points:
                 self._pulseGenerator.interrupt_with(points)
             else:
                 self._pulseGenerator.stop()
 
+    def _directionFor(self, remaining):
+        """Direction name for a signed distance still to go."""
+        if remaining > 0:
+            return "up"
+        return "down"
+
+    def _matchHandoffFreq(self, points, sequence):
+        """Rewrite the first segment so the join stays within one accel step.
+
+        No-op when the live speed already matches the planned first segment,
+        and when the fit step replaced that segment.
+        """
+        if not points or points[0][1] < 1 or points[0][0] <= 0:
+            return
+        planned = round(pulseGenerator.SM_FREQ / points[0][0] / 2)
+        if sequence[0] != planned:
+            return
+        live = self._pulseGenerator.freq
+        if live <= 0:
+            return
+        max_step = 0.0
+        prev = None
+        for freq, pulses in points:
+            if pulses < 1:
+                continue
+            if prev is not None:
+                max_step = max(max_step, abs(freq - prev))
+            prev = freq
+        if max_step > 0 and abs(live - points[0][0]) > max_step:
+            sequence[0] = round(pulseGenerator.SM_FREQ / live / 2)
+
     def _replan(self):
         """Recompute and update the motion profile from the current state.
 
         Called automatically when speed or acceleration is changed mid-move.
-        Captures current speed, performs a fast stop (~50 us) to clear the PIO
-        FIFO, then rebuilds the profile from the accurate pulse-counter position
-        and restarts.  Total gap is ~35 ms (dominated by _buildProfile + start).
+        The new profile is built while the current segment keeps stepping,
+        then swapped with a register-only commit so the step pin does not
+        dwell. A same-direction replan starts at the live speed. A remaining
+        distance of the opposite sign flips the direction pin at the commit
+        and starts from minSpeed.
         No-op during jog (no fixed target to replan toward).
         """
-        if self._jogging:
+        if self._jogging or not self.moving:
             return
 
-        currentSpeed = self.speed  # capture BEFORE stop clears _pulseLength
-
-        self._pulseGenerator.stop()  # fast stop: freeze SM + clear FIFO
-
-        remaining = self._target - self.position  # accurate from pulse counter
-
+        pos = self.position
+        remaining = self._target - pos
         if abs(remaining) < 1.0 / self._stepsPerUnit:
-            return  # already at target; stop already done
+            return
 
-        points = self._buildProfile(currentSpeed, remaining)
-        if points:
-            self._pulseGenerator.start(points)
+        new_dir = self._directionFor(remaining)
+        from_speed = self.speed if new_dir == self._direction else self._minSpeed
+        from_speed = max(from_speed, self._minSpeed)
+
+        points = self._buildProfile(from_speed, remaining)
+        if not points:
+            return
+        sequence, count = self._pulseGenerator._buildSequence(points)
+
+        pos = self.position
+        remaining = self._target - pos
+        if abs(remaining) < 1.0 / self._stepsPerUnit:
+            return
+        late_dir = self._directionFor(remaining)
+        if late_dir != new_dir:
+            points = self._buildProfile(self._minSpeed, remaining)
+            if not points:
+                return
+            sequence, count = self._pulseGenerator._buildSequence(points)
+            pos = self.position
+            remaining = self._target - pos
+            if abs(remaining) < 1.0 / self._stepsPerUnit:
+                return
+            late_dir = self._directionFor(remaining)
+
+        if late_dir == self._direction:
+            self._matchHandoffFreq(points, sequence)
+
+        built, best_i, best_n = self._pulseGenerator._scanSequence(sequence, count)
+        pg = self._pulseGenerator
+
+        def adjust(sequence, count):
+            # Integer steps. Going through the unit float and back can round
+            # the last pulse the wrong way.
+            target_steps = round(self._target * self._stepsPerUnit)
+            delta_steps = target_steps - self._pulseCounter.value
+            needed = abs(delta_steps)
+            # Same-direction handoff: the pulse already in progress still
+            # rises once after this read. A reversal starts a new profile
+            # from minSpeed, so that edge is not part of the new count.
+            same_dir = (delta_steps > 0) == (self._direction == "up")
+            if same_dir and needed > 1:
+                needed -= 1
+            return pg._applyFit(sequence, count, built, best_i, best_n, needed)
+
+        def arm_direction():
+            remaining_now = self._target - self.position
+            if abs(remaining_now) < 1.0 / self._stepsPerUnit:
+                return
+            dir_now = self._directionFor(remaining_now)
+            if dir_now != self._direction:
+                self._updateDirection(dir_now)
+
+        self._pulseGenerator._commitSequence(sequence, count, arm_direction, adjust)
 
     @property
     def timedOut(self):
