@@ -732,6 +732,9 @@ class SmartStepper:
 
         built, best_i, best_n = self._pulseGenerator._scanSequence(sequence, count)
         pg = self._pulseGenerator
+        # Pin write only. Deciding this later would spend the half-period
+        # that has to stay free for the direction change.
+        flip_to = None if late_dir == self._direction else late_dir
 
         def adjust(sequence, count):
             # Integer steps. Going through the unit float and back can round
@@ -748,14 +751,11 @@ class SmartStepper:
             return pg._applyFit(sequence, count, built, best_i, best_n, needed)
 
         def arm_direction():
-            remaining_now = self._target - self.position
-            if abs(remaining_now) < 1.0 / self._stepsPerUnit:
-                return
-            dir_now = self._directionFor(remaining_now)
-            if dir_now != self._direction:
-                self._updateDirection(dir_now)
+            self._updateDirection(flip_to)
 
-        self._pulseGenerator._commitSequence(sequence, count, arm_direction, adjust)
+        self._pulseGenerator._commitSequence(
+            sequence, count, arm_direction if flip_to is not None else None, adjust
+        )
 
     @property
     def timedOut(self):

@@ -17,8 +17,11 @@ _SM_STRIDE = const(0x18)
 _FJOIN_RX_BIT = const(1 << 30)
 
 # mov y, null: opcode 101, dest Y (010), op none, source NULL (011).
-# Passed as an int so sm.exec does not reassemble the string on every replan.
+# Written straight to SMx_INSTR. sm.exec() stalls the state machine for the
+# whole call, which stretches one step period at cruise.
 _MOV_Y_NULL = const(0xA043)
+_SM0_INSTR = const(0x502000D8)  # PIO0 SM0_INSTR; +_SM_STRIDE per SM
+_PIO0_IRQ = const(0x50200030)  # write 1 to clear that SM's irq flag
 
 # PIO0 TX DREQ indices for rp2.DMA.pack_ctrl(treq_sel=...)
 # Values 0-3 are identical on RP2040 and RP2350.
@@ -221,19 +224,50 @@ class PulseGenerator:
         self._triggerDMA()
 
     def _endSegment(self):
-        """End the in-flight segment after the current half-period."""
-        self._sm.exec(_MOV_Y_NULL)
+        """End the in-flight segment after the current half-period.
+
+        Clears this SM's IRQ flag first. The new segment's irq() waits if
+        that flag is still set, and the wait is added to one step period.
+        """
+        machine.mem32[_PIO0_IRQ] = 1 << self._smNum
+        machine.mem32[_SM0_INSTR + self._smNum * _SM_STRIDE] = _MOV_Y_NULL
+
+    @micropython.native
+    def _armSegment(self):
+        """Queue the new DMA words, then cancel the segment.
+
+        The next pull is at the end of this half-period. At 4800 Hz that is
+        at most 104 us away, so the FIFO has to be primed before the cancel
+        or the pull blocks and one step period stretches.
+        """
+        self._dma.active(True)
+        self._endSegment()
+
+    @micropython.native
+    def _waitStepEdge(self):
+        """Spin until the step pin changes.
+
+        Returns at the start of a half-period. A stuck pin falls through.
+        """
+        pin = self._pin
+        level = pin()
+        n = 0
+        while n < 200000:
+            if pin() != level:
+                return
+            n += 1
 
     def _commitSequence(self, sequence, count, before_trigger=None, adjust=None):
         """Swap to a prebuilt sequence. Register writes only.
 
         The current segment runs until this half-period ends. Stale words
-        already in the TX FIFO are dropped so the next pull is the new
-        profile, and DMA is triggered before that pull blocks.
+        already in the TX FIFO are dropped, and the new buffer is queued
+        before the segment is cancelled so the next pull does not block.
         `adjust(sequence, count)`, if given, runs after DMA is programmed and
         before the segment is cancelled so it can patch the pulse count from
-        a just-read position. `before_trigger` runs after the cancel and
-        before the new buffer starts (direction changes belong here).
+        a just-read position. `before_trigger` runs once a half-period has
+        just started and the segment is cancelled, before the next rising
+        edge (direction changes belong here).
         """
         self._dma.active(False)
         self._configureDMA(sequence, count)
@@ -245,10 +279,16 @@ class PulseGenerator:
             trans = _DMA_BASE + self._dma.channel * _DMA_STRIDE + _DMA_TRANS_COUNT
             machine.mem32[trans] = count
         self._clearFifos()
-        self._endSegment()
-        if before_trigger is not None:
-            before_trigger()
+        if before_trigger is None:
+            self._armSegment()
+            return
+        # A direction change has to land before the next rising edge. That
+        # edge follows the end of this half-period by a few PIO cycles, so
+        # catch the edge that opens the half-period first.
         self._triggerDMA()
+        self._waitStepEdge()
+        self._endSegment()
+        before_trigger()
 
     def _dropSegment(self, sequence, count, index):
         """Remove the 2-word segment at `index` and rewrite the sentinel."""

@@ -75,6 +75,10 @@ def _force_step_low(pin=None):
 def deploy():
     """Copy the smartstepper package and HIL scripts to the Pico."""
     print('  Deploying files to Pico...')
+    # '' is ahead of /lib on sys.path, so the imported package is /smartstepper.
+    stdout, rc = _mpremote('cp', '-r', str(_PACKAGE_DIR), ':/')
+    if rc != 0:
+        raise RuntimeError(f'deploy (root package) failed:\n{stdout}')
     # Deploy the package directory recursively (creates lib/smartstepper/ on the Pico).
     stdout, rc = _mpremote('cp', '-r', str(_PACKAGE_DIR) + '/', ':/lib')
     if rc != 0:
