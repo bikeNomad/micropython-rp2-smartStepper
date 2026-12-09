@@ -1,0 +1,18 @@
+{
+  "profile_time_x31_us": 218375,
+  "profile_time_value": 1.2292199,
+  "profile_us": 4865,
+  "accel_us": 2484,
+  "sequence_us": 3635,
+  "replan_us": 8618,
+  "replan_steps": 9600,
+  "after": {
+    "profile_time_x31_us": 213863,
+    "profile_us": 4948,
+    "accel_us": 2314,
+    "sequence_us": 3625,
+    "replan_cpu_us": 14461,
+    "commit_us": 633,
+    "replan_steps": 9600
+  }
+}

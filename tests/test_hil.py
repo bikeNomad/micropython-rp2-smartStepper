@@ -42,6 +42,7 @@ PICO_TEST_FILES = [
     str(_TESTS_DIR / 'test_config.py'),
     str(_TESTS_DIR / 'hil_moveto.py'),
     str(_TESTS_DIR / 'hil_replan.py'),
+    str(_TESTS_DIR / 'hil_replan_reverse.py'),
     str(_TESTS_DIR / 'hil_stop_restart.py'),
     str(_TESTS_DIR / 'hil_triangular.py'),
     str(_TESTS_DIR / 'hil_accel_time.py'),
@@ -74,6 +75,10 @@ def _force_step_low(pin=None):
 def deploy():
     """Copy the smartstepper package and HIL scripts to the Pico."""
     print('  Deploying files to Pico...')
+    # '' is ahead of /lib on sys.path, so the imported package is /smartstepper.
+    stdout, rc = _mpremote('cp', '-r', str(_PACKAGE_DIR), ':/')
+    if rc != 0:
+        raise RuntimeError(f'deploy (root package) failed:\n{stdout}')
     # Deploy the package directory recursively (creates lib/smartstepper/ on the Pico).
     stdout, rc = _mpremote('cp', '-r', str(_PACKAGE_DIR) + '/', ':/lib')
     if rc != 0:
@@ -452,6 +457,9 @@ def test_replan_profile(manager: saleae.Manager):
     Checks that:
       - The first 20% of steps cruise near 4800 Hz (fast phase).
       - The last 20% of steps cruise near 2400 Hz (slow phase after replan).
+      - No inter-edge gap reaches 5 ms.
+      - No pulse-to-pulse frequency jump exceeds one accel step of the
+        steepest ramp in the move.
     """
     channels = [hil_config.STEP_CHANNEL]
     tmpdir, stdout = run_capture(manager, 'hil_replan.py', channels)
@@ -480,8 +488,81 @@ def test_replan_profile(manager: saleae.Manager):
     assert peak_slow < 3000, \
         f'Slow phase peak {peak_slow:.0f} Hz, expected <3000 after replan to maxSpeed=25'
 
+    gaps = [edges[i + 1] - edges[i] for i in range(len(edges) - 1)]
+    max_gap = max(gaps)
+    assert max_gap < 0.005, (
+        f'No-pulse interval {max_gap * 1000:.2f} ms, expected < 5 ms'
+    )
+
+    # One smooth2 sample at the steepest part of the opening 5 -> 50 ramp.
+    def _smooth2(x):
+        return x * x * x * (x * (x * 6 - 15) + 10)
+
+    npts = 100
+    ys = [_smooth2(i / npts) for i in range(npts + 1)]
+    max_dy = max(abs(ys[i + 1] - ys[i]) for i in range(npts))
+    one_step_hz = 45 * max_dy * 96  # largest ramp in this move, units/s * steps/unit
+    jumps = [abs(freqs[i + 1] - freqs[i]) for i in range(len(freqs) - 1)]
+    max_jump = max(jumps)
+    assert max_jump <= one_step_hz * 1.25, (
+        f'Frequency jump {max_jump:.0f} Hz exceeds one accel step ({one_step_hz:.0f} Hz)'
+    )
+
     print(f'  PASS  test_replan_profile  '
-          f'({pico_count} steps, fast peak {peak_fast:.0f} Hz → slow peak {peak_slow:.0f} Hz)')
+          f'({pico_count} steps, fast peak {peak_fast:.0f} Hz → slow peak {peak_slow:.0f} Hz, '
+          f'max gap {max_gap * 1000:.2f} ms, max jump {max_jump:.0f} Hz)')
+
+
+def test_replan_direction_reversal(manager: saleae.Manager):
+    """A replan whose target is behind the axis steps back toward it.
+
+    During cruise the Pico sets _target behind position and changes maxSpeed,
+    which is what calls _replan(). The dir pin must fall, and the final
+    PulseCounter value must land on that target.
+    """
+    channels = [hil_config.STEP_CHANNEL, hil_config.DIR_CHANNEL]
+    tmpdir, stdout = run_capture(manager, 'hil_replan_reverse.py', channels)
+
+    values = _parse_hil_stdout(stdout)
+    steps = values.get('done.steps')
+    target_steps = values.get('done.target_steps')
+    assert steps is not None and target_steps is not None, (
+        f'Pico did not print done steps/target\nstdout: {stdout}'
+    )
+    assert values.get('done.dir') == 'down', (
+        f'Expected dir=down after the reversal, got {values.get("done.dir")}'
+    )
+    assert abs(steps - target_steps) <= 2, (
+        f'Final count {steps} is not the replanned target {target_steps}'
+    )
+
+    saleae_net = parse_net_position(
+        tmpdir / 'digital.csv',
+        hil_config.STEP_CHANNEL,
+        hil_config.DIR_CHANNEL,
+    )
+    assert saleae_net == steps, (
+        f'Saleae net ({saleae_net}) != PulseCounter ({steps})'
+    )
+
+    dir_col = f'Channel {hil_config.DIR_CHANNEL}'
+    saw_high = False
+    saw_fall = False
+    prev = None
+    with open(tmpdir / 'digital.csv', newline='') as f:
+        for row in csv.DictReader(f):
+            val = int(row[dir_col])
+            if val == 1:
+                saw_high = True
+            if prev == 1 and val == 0:
+                saw_fall = True
+            prev = val
+    assert saw_high and saw_fall, 'Direction pin did not fall during the replan'
+
+    print(
+        f'  PASS  test_replan_direction_reversal  '
+        f'(steps={steps}, target={target_steps})'
+    )
 
 
 def test_multiaxis_sync(manager: saleae.Manager):
@@ -793,6 +874,7 @@ TESTS = [
     test_triangular_profile,
     test_accel_time_profile,
     test_replan_profile,
+    test_replan_direction_reversal,
     test_stop_restart,
     test_multiaxis_sync,
     test_arc_quarter_circle,
